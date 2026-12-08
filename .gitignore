@@ -218,3 +218,13 @@ __marimo__/
 gradio_outputs/
 outputs/
 data/
+temp_outputs/
+
+# ゆうぷろカスタム ローカル実行時に生成される設定ファイル
+dictionary.txt
+ref_audio_presets/
+tone_library.json
+
+# ゆうぷろカスタムのオプション設定・前回入力（ローカル）
+yuupro_settings.json
+yuupro_previous_input.json
