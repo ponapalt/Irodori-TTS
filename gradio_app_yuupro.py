@@ -352,7 +352,9 @@ def apply_dict(text, dict_text, enabled=True):
 
 
 def preview_dict(text, dict_text, enabled):
-    return gr.update(value=apply_dict((text or "").strip(), dict_text, enabled), visible=True)
+    """生成で実際に読まれる文章（読み辞書の適用と、旧絵文字のタグ変換を済ませたもの）。"""
+    _original, processed, _emoji_note = _prepare_text(text or "", dict_text, enabled)
+    return gr.update(value=processed, visible=True)
 
 
 def save_dict_to_file(dict_text):
