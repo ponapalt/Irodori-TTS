@@ -356,6 +356,15 @@ class HandlerTests(unittest.TestCase):
         *_, info = self._clone(dict_text="hello=konnichiwa")
         self.assertIn("辞書適用後: konnichiwa world", info)
 
+    def test_dictionary_preview_shows_what_will_be_read(self):
+        shown = self.app.preview_dict("hello 😊", "hello=konnichiwa", True)
+        self.assertEqual(shown["value"], "konnichiwa [cheerful]")
+
+    def test_runtime_key_accepts_the_fields_the_app_sets(self):
+        key = self.app._make_key("dummy.safetensors", self.app._resolve_precision())
+        self.assertEqual(key.codec_repo, self.app.CODEC_REPO)
+        self.assertEqual(key.model_precision, "fp32")
+
     def test_voice_caption_with_a_reference_is_rejected_in_japanese(self):
         import gradio as gr
 
