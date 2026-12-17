@@ -17,7 +17,7 @@ import torch
 
 from irodori_tts import tone_presets
 from irodori_tts.checkpoint import InferenceDefaults
-from irodori_tts.inference_runtime import InferenceRuntime
+from irodori_tts.inference_runtime import InferenceRuntime, RuntimeKey
 from irodori_tts.legacy_emoji import LEGACY_EMOJI_TAGS, convert_emoji_to_tags
 from irodori_tts.tone_custom import build_custom_caption
 from irodori_tts.tone_request import MAX_GENERATION_SECONDS, build_request_kwargs
@@ -217,9 +217,9 @@ def _stub_runtime():
     """A runtime on a tiny model with a dummy codec; reference loading is stubbed."""
     runtime = object.__new__(InferenceRuntime)
     runtime._infer_lock = threading.RLock()
-    runtime.key = SimpleNamespace(
-        model_device="cpu", model_precision="fp32", codec_device="cpu", codec_precision="fp32"
-    )
+    runtime.key = RuntimeKey(checkpoint="unused", model_device="cpu", codec_device="cpu")
+    runtime._active_weights = None
+    runtime._host_parameters = []
     runtime.codec_device = torch.device("cpu")
     runtime._select_lora_adapter = lambda *args, **kwargs: nullcontext()
     runtime._load_speaker_embedding_condition = lambda **kwargs: (None, None)
