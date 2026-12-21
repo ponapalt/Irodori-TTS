@@ -15,10 +15,11 @@ from unittest.mock import patch
 
 import torch
 
-from irodori_tts import tone_presets
+from irodori_tts import tone_presets, yuupro_text
 from irodori_tts.checkpoint import InferenceDefaults
 from irodori_tts.inference_runtime import InferenceRuntime, RuntimeKey
 from irodori_tts.legacy_emoji import LEGACY_EMOJI_TAGS, convert_emoji_to_tags
+from irodori_tts.request import SamplingRequest
 from irodori_tts.tone_custom import build_custom_caption
 from irodori_tts.tone_request import MAX_GENERATION_SECONDS, build_request_kwargs
 from irodori_tts.yuupro_migrate import (
@@ -95,12 +96,140 @@ class RequestKwargsTests(unittest.TestCase):
         self.assertEqual(kwargs["speaker_kv_scale"], 1.5)
         self.assertIsNone(build_request_kwargs(text="a", speaker_kv_scale=1.5)["speaker_kv_scale"])
 
+    def test_continuation_needs_audio_and_transcript(self):
+        for kwargs in ({"continuation_wav": "a.wav"}, {"original_text": "前の文"}):
+            with self.assertRaisesRegex(ValueError, "続き生成"):
+                build_request_kwargs(text="a", **kwargs)
+        kwargs = build_request_kwargs(text="a", continuation_wav="a.wav", original_text=" 前の文 ")
+        self.assertEqual((kwargs["continuation_wav"], kwargs["original_text"]), ("a.wav", "前の文"))
+
+    def test_guidance_defaults_are_those_of_the_request(self):
+        built = build_request_kwargs(text="a")
+        request = SamplingRequest(text="a")
+        for name in (
+            "cfg_guidance_mode",
+            "cfg_min_t",
+            "cfg_max_t",
+            "cfg_min_t_voice",
+            "cfg_min_t_style",
+            "cfg_min_t_tag",
+            "truncation_factor",
+            "rescale_k",
+            "rescale_sigma",
+        ):
+            self.assertEqual(built[name], getattr(request, name), name)
+
+    def test_rescaling_needs_both_values(self):
+        with self.assertRaisesRegex(ValueError, "再スケーリング"):
+            build_request_kwargs(text="a", rescale_k=2.0)
+        kwargs = build_request_kwargs(text="a", rescale_k=2.0, rescale_sigma=3.0)
+        self.assertEqual((kwargs["rescale_k"], kwargs["rescale_sigma"]), (2.0, 3.0))
+
+    def test_guidance_values_are_checked(self):
+        with self.assertRaisesRegex(ValueError, "条件反映方式"):
+            build_request_kwargs(text="a", cfg_guidance_mode="fast")
+        with self.assertRaisesRegex(ValueError, "0〜1"):
+            build_request_kwargs(text="a", cfg_min_t=1.5)
+        with self.assertRaisesRegex(ValueError, "打ち切り係数"):
+            build_request_kwargs(text="a", truncation_factor=0)
+
     def test_length_is_bounded_by_one_generation(self):
         kwargs = build_request_kwargs(text="a", seconds=20, max_seconds=10)
         self.assertEqual((kwargs["seconds"], kwargs["max_seconds"]), (20.0, 20.0))
         with self.assertRaisesRegex(ValueError, "最大"):
             build_request_kwargs(text="a", seconds=MAX_GENERATION_SECONDS + 1)
         self.assertEqual(build_request_kwargs(text="a")["max_seconds"], MAX_GENERATION_SECONDS)
+
+
+class DictionaryTests(unittest.TestCase):
+    def test_tags_are_left_alone(self):
+        entries = {"soft": "そふと", "彩": "いろどり"}
+        self.assertEqual(
+            yuupro_text.apply_dictionary("[soft, calm]彩は<soft>soft</soft>", entries),
+            "[soft, calm]いろどりは<soft>そふと</soft>",
+        )
+
+    def test_longest_word_first_and_no_second_pass(self):
+        entries = {"AB": "x", "A": "AB"}
+        self.assertEqual(yuupro_text.apply_dictionary("AB A", entries), "x AB")
+
+    def test_parse_skips_lines_without_both_sides(self):
+        self.assertEqual(
+            yuupro_text.parse_dictionary("# memo\na=b\n=c\nd=\n e = f "), {"a": "b", "e": "f"}
+        )
+
+    def test_scoped_tag_names_follow_the_ui(self):
+        import gradio_app
+
+        self.assertEqual(yuupro_text.SCOPED_TAG_NAMES, gradio_app.SCOPED_TAGS)
+
+
+class SplitTests(unittest.TestCase):
+    TEXT = "吾輩は猫である。名前はまだ無い。どこで生れたかとんと見当がつかぬ。" * 6
+
+    def test_pieces_join_back_and_cut_after_sentence_ends(self):
+        pieces = yuupro_text.split_text(self.TEXT, 8.0)
+        self.assertGreater(len(pieces), 2)
+        self.assertEqual("".join(pieces), self.TEXT)
+        for piece in pieces:
+            self.assertTrue(piece.endswith("。"), piece)
+
+    def test_a_cut_never_falls_inside_a_tag_or_a_character(self):
+        text = (
+            "あ" * 30 + "[calm, measured narration]" + "い" * 30 + "👨\u200d👩\u200d👧" + "う" * 30
+        )
+        for piece in yuupro_text.split_text(text, 3.0):
+            self.assertEqual(piece.count("["), piece.count("]"))
+            self.assertFalse(piece.startswith("\u200d"))
+        self.assertEqual("".join(yuupro_text.split_text(text, 3.0)), text)
+
+    def test_scoped_tags_are_closed_and_reopened_across_a_cut(self):
+        text = "<soft>" + "あ" * 40 + "</soft>"
+        pieces = yuupro_text.split_text(text, 4.0)
+        self.assertGreater(len(pieces), 1)
+        for piece in pieces:
+            self.assertTrue(piece.startswith("<soft>") and piece.endswith("</soft>"), piece)
+
+    def test_unbalanced_scoped_tags_are_not_repaired(self):
+        pieces = yuupro_text.split_text("<soft>" + "あ" * 40, 4.0)
+        self.assertEqual("".join(pieces), "<soft>" + "あ" * 40)
+
+    def test_tag_only_pieces_join_their_neighbor(self):
+        pieces = yuupro_text.split_text("あいうえお。" + "[pause]" * 20, 0.5)
+        self.assertTrue(all(yuupro_text.plain_text(p).strip() for p in pieces))
+
+    def test_empty_text_stays_whole(self):
+        self.assertEqual(yuupro_text.split_text("", 5.0), [""])
+
+    def test_a_short_text_does_not_ask_the_duration_predictor(self):
+        def predict(_piece):
+            raise AssertionError("must not be asked")
+
+        self.assertEqual(
+            yuupro_text.plan_pieces("こんにちは。", predict, limit_seconds=60), ["こんにちは。"]
+        )
+
+    def test_a_text_the_model_finds_short_enough_is_one_piece(self):
+        asked = []
+        pieces = yuupro_text.plan_pieces(
+            self.TEXT, lambda t: asked.append(t) or 30.0, limit_seconds=60
+        )
+        self.assertEqual(pieces, [self.TEXT])
+        self.assertEqual(asked, [self.TEXT])
+
+    def test_a_long_text_is_split_until_every_piece_is_safe(self):
+        def predict(piece):
+            return min(60.0, len(piece) * 0.5)  # saturates at the limit like the runtime
+
+        text = self.TEXT * 3
+        pieces = yuupro_text.plan_pieces(text, predict, limit_seconds=60)
+        self.assertGreater(len(pieces), 2)
+        self.assertEqual("".join(pieces), text)
+        self.assertTrue(all(predict(p) <= 45 for p in pieces))
+
+    def test_an_unsplittable_text_is_returned_whole(self):
+        text = "[" + "a" * 400 + "]"
+        self.assertEqual(yuupro_text.plan_pieces(text, lambda t: 60.0, limit_seconds=60), [text])
 
 
 class MigrationTests(unittest.TestCase):
@@ -361,6 +490,86 @@ class HandlerTests(unittest.TestCase):
     def test_dictionary_preview_shows_what_will_be_read(self):
         shown = self.app.preview_dict("hello 😊", "hello=konnichiwa", True)
         self.assertEqual(shown["value"], "konnichiwa [cheerful]")
+
+    def test_dictionary_leaves_tags_alone(self):
+        *_, info = self._clone(text="[soft]hello", dict_text="soft=konnichiwa")
+        self.assertNotIn("辞書適用後", info)
+
+    def test_tail_silence_lengthens_the_audio(self):
+        import soundfile as sf
+
+        plain, *_ = self._clone()
+        padded, *_, info = self._clone(silence=2.0)
+        (plain_wav, rate), (padded_wav, _) = sf.read(plain), sf.read(padded)
+        self.assertEqual(len(padded_wav) - len(plain_wav), round(2.0 * rate))
+        self.assertIn("末尾無音: 2.0秒", info)
+
+    def test_a_long_text_is_split_generated_in_turn_and_joined(self):
+        import soundfile as sf
+
+        text = "吾輩は猫である。名前はまだ無い。どこで生れたかとんと見当がつかぬ。" * 6
+        self.runtime.predict_seconds = lambda req, **kwargs: min(60.0, len(req.text) * 0.5)
+        generated = []
+        real = self.runtime.synthesize
+        self.runtime.synthesize = lambda req, **kwargs: generated.append(req) or real(req, **kwargs)
+        audio, _cand, paths, _dl, info = self._clone(
+            text=text, num_candidates=3, split_long=True, chain_split=False
+        )
+        self.assertGreater(len(generated), 1)
+        self.assertEqual("".join(r.text for r in generated), text)
+        self.assertTrue(all(r.continuation_wav is None for r in generated))
+        self.assertEqual(len(paths), 1)
+        self.assertIn(f"{len(generated)}片に分割", info)
+        self.assertGreater(len(sf.read(audio)[0]), 0)
+
+    def test_split_pieces_are_chained_as_continuations(self):
+        text = "吾輩は猫である。名前はまだ無い。どこで生れたかとんと見当がつかぬ。" * 6
+        self.runtime.predict_seconds = lambda req, **kwargs: min(60.0, len(req.text) * 0.5)
+        generated = []
+        real = self.runtime.synthesize
+
+        def record(req, **kwargs):
+            generated.append(replace(req))
+            return real(req, **kwargs)
+
+        self.runtime.synthesize = record
+        with patch(
+            "irodori_tts.inference_runtime.load_continuation_latent",
+            lambda req, codec, latent_dim: torch.zeros(5, latent_dim),
+        ):
+            *_, info = self._clone(text=text, split_long=True, chain_split=True)
+        self.assertIsNone(generated[0].continuation_wav)
+        for previous, piece in zip(generated, generated[1:], strict=False):
+            self.assertEqual(piece.original_text, previous.text)
+            self.assertTrue(piece.continuation_wav)
+        self.assertIn("続き生成でつなぎ済み", info)
+
+    def test_splitting_can_be_turned_off(self):
+        text = "吾輩は猫である。名前はまだ無い。" * 20
+        self.runtime.predict_seconds = lambda req, **kwargs: self.fail("must not predict")
+        self._clone(text=text, split_long=False)
+
+    def test_a_manual_length_is_never_split(self):
+        text = "吾輩は猫である。名前はまだ無い。" * 20
+        self.runtime.predict_seconds = lambda req, **kwargs: self.fail("must not predict")
+        self._clone(text=text, specified_seconds=2.0)
+
+    def test_continuation_with_only_one_half_is_rejected_in_japanese(self):
+        import gradio as gr
+
+        with self.assertRaises(gr.Error) as caught:
+            self._design(cont_text="前の文")
+        self.assertIn("続き生成", str(caught.exception))
+
+    def test_guidance_options_reach_the_request(self):
+        generated = []
+        real = self.runtime.synthesize
+        self.runtime.synthesize = lambda req, **kwargs: generated.append(req) or real(req, **kwargs)
+        self._design(guidance_mode="alternating", cfg_min_t_tag=0.4, truncation_factor=1.5)
+        request = generated[0]
+        self.assertEqual(request.cfg_guidance_mode, "alternating")
+        self.assertEqual(request.cfg_min_t_tag, 0.4)
+        self.assertEqual(request.truncation_factor, 1.5)
 
     def test_runtime_key_accepts_the_fields_the_app_sets(self):
         key = self.app._make_key("dummy.safetensors", self.app._resolve_precision())

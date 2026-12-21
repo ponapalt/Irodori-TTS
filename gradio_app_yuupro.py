@@ -12,13 +12,14 @@ import functools
 import gc
 import json
 import os
-import re
 import shutil
 import socket
 import subprocess as sp
 import sys
+import tempfile
 import traceback
 from collections import OrderedDict
+from dataclasses import fields, replace
 from datetime import datetime
 from pathlib import Path
 
@@ -43,6 +44,7 @@ from irodori_tts.tone_presets import CATEGORIES, category_label
 from irodori_tts.tone_presets import get_preset as get_tone_preset
 from irodori_tts.tone_request import MAX_GENERATION_SECONDS, build_request_kwargs
 from irodori_tts import yuupro_options as opts
+from irodori_tts import yuupro_text
 
 # --- ローカル設定 ---
 # OUTPUT_DIR は既定の保存先。保存先やファイル名は「オプション設定」タブで変更できる（yuupro_options）。
@@ -265,7 +267,15 @@ def apply_speed(path, rate):
     return out, True
 
 
-def _save_candidates(result, prefix, do_save, speed, text):
+def _with_tail_silence(audio, sample_rate, silence, speed):
+    """音声の末尾に無音を足す。話速変更（atempo）の後にちょうど silence 秒になるよう、変更前は speed 倍の長さにする。"""
+    if silence <= 0:
+        return audio
+    applied = speed if _FFMPEG_AVAILABLE and abs(speed - 1.0) >= 0.01 else 1.0
+    return torch.nn.functional.pad(audio, (0, round(silence * applied * sample_rate)))
+
+
+def _save_candidates(result, prefix, do_save, speed, text, silence=0.0):
     """全候補を内部領域（temp_outputs）に作って話速を適用し、(表示用パスのリスト, 保存結果の文言リスト) を返す。
 
     do_save が真なら「オプション設定」の保存先・ファイル名で書き出す（yuupro_options.publish_candidates）。
@@ -278,7 +288,8 @@ def _save_candidates(result, prefix, do_save, speed, text):
     speed_failed = False
     for i, audio in enumerate(result.audios, start=1):
         name = f"{prefix}_{stamp}_{i:02d}.wav" if multi else f"{prefix}_{stamp}.wav"
-        raw = str(save_wav(opts.TEMP_DIR / name, audio.float(), result.sample_rate))
+        audio = _with_tail_silence(audio.float(), result.sample_rate, silence, speed)
+        raw = str(save_wav(opts.TEMP_DIR / name, audio, result.sample_rate))
         path, ok = apply_speed(raw, speed)
         if path != raw:
             Path(raw).unlink(missing_ok=True)
@@ -328,27 +339,12 @@ def unload_model():
     gr.Info("モデルをメモリから解放しました。次回の生成時に再読み込みします。")
 
 
-def parse_dict(text):
-    d = {}
-    if not text:
-        return d
-    for line in text.strip().split("\n"):
-        if "=" not in line:
-            continue
-        k, _, v = line.partition("=")
-        k, v = k.strip(), v.strip()
-        if k and v:
-            d[k] = v
-    return d
+parse_dict = yuupro_text.parse_dictionary
 
 
 def apply_dict(text, dict_text, enabled=True):
-    entries = parse_dict(dict_text) if enabled else {}
-    if not entries:
-        return text
-    # 長い表記を優先して1パスで置換する。置換後の文字列が別のエントリで再置換されることはない。
-    pattern = "|".join(re.escape(k) for k in sorted(entries, key=len, reverse=True))
-    return re.sub(pattern, lambda m: entries[m.group()], text)
+    """読み辞書を適用する。タグ（[...] と <...>）の中身は置換しない。"""
+    return yuupro_text.apply_dictionary(text, parse_dict(dict_text) if enabled else {})
 
 
 def preview_dict(text, dict_text, enabled):
@@ -733,9 +729,9 @@ def _runtime_warnings(result):
 
 
 def _finish_generation(result, *, kind, original, processed, emoji_note, mode, icon, save_audio, speed,
-                       extra=""):
+                       extra="", silence=0.0, pieces=1, chained=True):
     """候補を保存し、出力欄（音声・候補切替・パス・ダウンロード・生成情報）への出力タプルを返す。"""
-    paths, save_notes = _save_candidates(result, kind, save_audio, speed, original)
+    paths, save_notes = _save_candidates(result, kind, save_audio, speed, original, silence)
     save_loc = "📁ローカル保存" if save_audio else "🗑️保存なし(一時表示)"
     info = (
         f"{icon} {MODEL_NAME}({mode}) | Seed: {result.used_seed} | "
@@ -743,6 +739,10 @@ def _finish_generation(result, *, kind, original, processed, emoji_note, mode, i
     )
     if len(paths) > 1:
         info += f" | 候補: {len(paths)}本"
+    if pieces > 1:
+        info += f" | ✂️ {pieces}片に分割" + ("（続き生成でつなぎ済み）" if chained else "")
+    if silence > 0:
+        info += f" | 末尾無音: {silence:.1f}秒"
     info += extra + _speed_info(speed)
     if original != processed:
         info += f"\n📖 辞書適用後: {processed}"
@@ -755,19 +755,101 @@ def _finish_generation(result, *, kind, original, processed, emoji_note, mode, i
     return (*_candidate_outputs(paths), info)
 
 
-def _synthesize(progress, **request_kwargs):
-    """リクエストを組み立ててモデルを用意し、生成する。入力の組み合わせの誤りは先に日本語で知らせる。"""
+def _plan_pieces(runtime, kwargs, progress):
+    """生成する文章の片のリスト。1回で収まる文章、指定長さ（seconds）のある生成は分割しない。"""
+    if kwargs["seconds"] is not None:
+        return [kwargs["text"]]
+
+    def predict(piece):
+        request = SamplingRequest(**{**kwargs, "text": piece, "num_candidates": 1})
+        return runtime.predict_seconds(request)
+
+    _report_stage(progress, _STAGE_GENERATE, "📏 文章の長さを確認中…")
+    return yuupro_text.plan_pieces(kwargs["text"], predict, limit_seconds=kwargs["max_seconds"])
+
+
+def _synthesize_pieces(runtime, kwargs, pieces, chain, progress):
+    """片を順に生成して1本につなぐ。chain なら、前の片の音声と文章を次の片の続き生成の履歴にする。
+
+    つなぐ候補は1本だけ（複数候補は片ごとの組み合わせが爆発するため）。
+    """
+    results = []
+    with tempfile.TemporaryDirectory(dir=_ensure_temp_dir()) as workdir:
+        previous = (kwargs["continuation_wav"], kwargs["original_text"])
+        for index, piece in enumerate(pieces, start=1):
+            _report_stage(progress, _STAGE_GENERATE, f"🎵 音声を生成中…（{index}/{len(pieces)} 片）")
+            request = SamplingRequest(**{
+                **kwargs, "text": piece, "num_candidates": 1,
+                "continuation_wav": previous[0], "original_text": previous[1],
+            })
+            result = runtime.synthesize(request, log_fn=lambda m: print(m, flush=True))
+            results.append(result)
+            if chain:
+                path = save_wav(Path(workdir) / f"piece_{index:03d}.wav", result.audio.float(), result.sample_rate)
+                previous = (str(path), piece)
+            else:
+                previous = (None, None)
+    # 片の間に無音は挟まない。続き生成でつないだ片は次の片の頭から自然に続き、文の切れ目の間は
+    # 各片の末尾に残る無音に任せる（trim_tail が削るのは平らになった末尾だけ）。
+    audio = torch.cat([r.audio.float() for r in results], dim=-1)
+    messages = list(dict.fromkeys(m for r in results for m in r.messages))
+    return replace(
+        results[0], audio=audio, audios=[audio], messages=messages,
+        total_to_decode=sum(r.total_to_decode for r in results),
+    )
+
+
+def _ensure_temp_dir():
+    opts.TEMP_DIR.mkdir(parents=True, exist_ok=True)
+    return opts.TEMP_DIR
+
+
+def _synthesize(progress, split=False, chain=True, **request_kwargs):
+    """リクエストを組み立ててモデルを用意し、生成する。入力の組み合わせの誤りは先に日本語で知らせる。
+
+    split なら、1回で収まらない長さの文章を分割して順に生成し、(結果, 片の数) を返す。
+    """
     try:
         kwargs = build_request_kwargs(**request_kwargs)
     except ValueError as exc:
         raise gr.Error(str(exc)) from exc
     runtime = _ensure_model(progress)
-    _report_stage(progress, _STAGE_GENERATE, "🎵 音声を生成中…")
-    return runtime.synthesize(SamplingRequest(**kwargs), log_fn=lambda m: print(m, flush=True))
+    pieces = _plan_pieces(runtime, kwargs, progress) if split else [kwargs["text"]]
+    if len(pieces) == 1:
+        _report_stage(progress, _STAGE_GENERATE, "🎵 音声を生成中…")
+        request = SamplingRequest(**kwargs)
+        return runtime.synthesize(request, log_fn=lambda m: print(m, flush=True)), 1
+    if kwargs["num_candidates"] > 1:
+        gr.Info("長い文章を分割して生成するため、候補は1本だけ作ります。")
+    return _synthesize_pieces(runtime, kwargs, pieces, chain, progress), len(pieces)
+
+
+def _continuation_kwargs(cont_audio, cont_text, dict_text, dict_enabled):
+    """続き生成の入力（前の音声とその文章）。片方だけの指定は build_request_kwargs が日本語で断る。"""
+    path = _coerce_gradio_file_path(cont_audio)
+    text = (cont_text or "").strip()
+    if text:
+        text = _prepare_text(text, dict_text, dict_enabled)[1]
+    return {"continuation_wav": path, "original_text": text or None}
+
+
+def _guidance_kwargs(guidance_mode, cfg_min_t, cfg_max_t, cfg_min_t_voice, cfg_min_t_style,
+                     cfg_min_t_tag, truncation_factor, rescale_k, rescale_sigma):
+    """「詳細なガイダンス」欄の値。空欄の数値は None（その機能を使わない）。"""
+    def blank_is_none(value):
+        return None if value is None or str(value).strip() == "" else float(value)
+
+    return {
+        "cfg_guidance_mode": guidance_mode, "cfg_min_t": cfg_min_t, "cfg_max_t": cfg_max_t,
+        "cfg_min_t_voice": cfg_min_t_voice, "cfg_min_t_style": cfg_min_t_style,
+        "cfg_min_t_tag": cfg_min_t_tag,
+        "truncation_factor": blank_is_none(truncation_factor),
+        "rescale_k": blank_is_none(rescale_k), "rescale_sigma": blank_is_none(rescale_sigma),
+    }
 
 
 @_friendly_errors
-def generate_clone(text, style_caption, ref_audio, extra_refs, speaker_embed_file, speaker_embed_path_text, num_steps, cfg_t, cfg_s, cfg_style, cfg_tag, seed_raw, speed, dict_text, dict_enabled, save_audio, num_candidates, max_seconds, specified_seconds, dur_scale, t_schedule_mode, sway_coeff, speaker_kv_scale, lora_adapter_raw, progress=gr.Progress()):
+def generate_clone(text, style_caption, ref_audio, extra_refs, speaker_embed_file, speaker_embed_path_text, num_steps, cfg_t, cfg_s, cfg_style, cfg_tag, seed_raw, speed, dict_text, dict_enabled, save_audio, num_candidates, max_seconds, specified_seconds, dur_scale, t_schedule_mode, sway_coeff, speaker_kv_scale, lora_adapter_raw, silence=0.0, split_long=True, chain_split=True, cont_audio=None, cont_text="", guidance_mode="independent", cfg_min_t=0.5, cfg_max_t=1.0, cfg_min_t_voice=0.7, cfg_min_t_style=0.7, cfg_min_t_tag=0.7, truncation_factor=None, rescale_k=None, rescale_sigma=None, progress=gr.Progress()):
     if not text or not text.strip():
         raise gr.Error("テキストを入力してください")
     original, processed, emoji_note = _prepare_text(text, dict_text, dict_enabled)
@@ -780,14 +862,17 @@ def generate_clone(text, style_caption, ref_audio, extra_refs, speaker_embed_fil
     # 1.0 はスケーリングなしと等価なので無効（None）として扱う
     kv_scale = float(speaker_kv_scale) if abs(float(speaker_kv_scale) - 1.0) >= 0.01 else None
     seconds = float(specified_seconds) if specified_seconds and float(specified_seconds) > 0 else None
-    result = _synthesize(
-        progress,
+    result, pieces = _synthesize(
+        progress, split=split_long, chain=chain_split,
         text=processed, style_caption=style_caption, ref_wavs=refs, ref_embed=speaker_embed,
         cfg_scale_text=cfg_t, cfg_scale_speaker=cfg_s, cfg_scale_style=cfg_style, cfg_scale_tag=cfg_tag,
         num_steps=num_steps, seed=_parse_seed(seed_raw), num_candidates=num_candidates,
         seconds=seconds, duration_scale=dur_scale, max_seconds=max_seconds,
         t_schedule_mode=t_schedule_mode, sway_coeff=sway_coeff, speaker_kv_scale=kv_scale,
         lora_adapter=_parse_optional_str(lora_adapter_raw),
+        **_continuation_kwargs(cont_audio, cont_text, dict_text, dict_enabled),
+        **_guidance_kwargs(guidance_mode, cfg_min_t, cfg_max_t, cfg_min_t_voice, cfg_min_t_style,
+                           cfg_min_t_tag, truncation_factor, rescale_k, rescale_sigma),
     )
     if speaker_embed is not None:
         mode = "埋め込みあり"
@@ -799,6 +884,8 @@ def generate_clone(text, style_caption, ref_audio, extra_refs, speaker_embed_fil
         mode = "参照なし"
     if style_caption and style_caption.strip():
         mode += "/スタイル説明文あり"
+    if _coerce_gradio_file_path(cont_audio):
+        mode += "/続き生成"
     extra = ""
     if kv_scale is not None and (refs or speaker_embed is not None):
         extra += f" | 似せ具合の強調: {kv_scale:.1f}x"
@@ -809,26 +896,32 @@ def generate_clone(text, style_caption, ref_audio, extra_refs, speaker_embed_fil
     return _finish_generation(
         result, kind="clone", original=original, processed=processed, emoji_note=emoji_note,
         mode=mode, icon="🎤", save_audio=save_audio, speed=speed, extra=extra,
+        silence=float(silence or 0), pieces=pieces, chained=chain_split,
     )
 
 
 @_friendly_errors
-def generate_design(text, voice_caption, style_caption, num_steps, cfg_t, cfg_voice, cfg_style, cfg_tag, seed_raw, speed, dict_text, dict_enabled, save_audio, num_candidates, t_schedule_mode, sway_coeff, progress=gr.Progress()):
+def generate_design(text, voice_caption, style_caption, num_steps, cfg_t, cfg_voice, cfg_style, cfg_tag, seed_raw, speed, dict_text, dict_enabled, save_audio, num_candidates, t_schedule_mode, sway_coeff, silence=0.0, split_long=True, chain_split=True, cont_audio=None, cont_text="", guidance_mode="independent", cfg_min_t=0.5, cfg_max_t=1.0, cfg_min_t_voice=0.7, cfg_min_t_style=0.7, cfg_min_t_tag=0.7, truncation_factor=None, rescale_k=None, rescale_sigma=None, progress=gr.Progress()):
     if not text or not text.strip():
         raise gr.Error("テキストを入力してください")
     original, processed, emoji_note = _prepare_text(text, dict_text, dict_enabled)
-    result = _synthesize(
-        progress,
+    result, pieces = _synthesize(
+        progress, split=split_long, chain=chain_split,
         text=processed, voice_caption=voice_caption, style_caption=style_caption,
         cfg_scale_text=cfg_t, cfg_scale_voice=cfg_voice, cfg_scale_style=cfg_style, cfg_scale_tag=cfg_tag,
         num_steps=num_steps, seed=_parse_seed(seed_raw), num_candidates=num_candidates,
         t_schedule_mode=t_schedule_mode, sway_coeff=sway_coeff,
+        **_continuation_kwargs(cont_audio, cont_text, dict_text, dict_enabled),
+        **_guidance_kwargs(guidance_mode, cfg_min_t, cfg_max_t, cfg_min_t_voice, cfg_min_t_style,
+                           cfg_min_t_tag, truncation_factor, rescale_k, rescale_sigma),
     )
     voice = "声の説明文あり" if voice_caption and voice_caption.strip() else "声の指定なし"
     style = "スタイル説明文あり" if style_caption and style_caption.strip() else "スタイル説明文なし"
+    mode = f"{voice}/{style}" + ("/続き生成" if _coerce_gradio_file_path(cont_audio) else "")
     return _finish_generation(
         result, kind="design", original=original, processed=processed, emoji_note=emoji_note,
-        mode=f"{voice}/{style}", icon="🎨", save_audio=save_audio, speed=speed,
+        mode=mode, icon="🎨", save_audio=save_audio, speed=speed,
+        silence=float(silence or 0), pieces=pieces, chained=chain_split,
     )
 
 
@@ -1037,6 +1130,86 @@ def _build_style_panel(prefix):
     return style
 
 
+# 「詳細なガイダンス」欄の既定値は SamplingRequest の既定値に合わせる（直書きして食い違わせない）
+_REQUEST_DEFAULTS = {f.name: f.default for f in fields(SamplingRequest)}
+# 末尾無音の上限（秒）
+MAX_TAIL_SILENCE = 10.0
+
+
+def _build_output_options():
+    """生成後の仕上げ（末尾無音）と、長文の自動分割の設定。2つのタブで共通。"""
+    silence = gr.Slider(
+        0.0, MAX_TAIL_SILENCE, 0.0, step=0.1, label="🔇 末尾に足す無音（秒）",
+        info="音声の最後に無音を足します。連結して使うときの間に。話速の変更後にこの長さになります。",
+    )
+    split = gr.Checkbox(
+        label="✂️ 長い文章は自動で分割して生成し、1本につなぐ", value=True,
+        info="1回で生成できる長さ（最大60秒）に収まらない文章だけを、句点などの切れ目で分けます。"
+        "短い文章には何もしません。分割したときは候補が1本になります。",
+    )
+    chain = gr.Checkbox(
+        label="🔗 分割した片は、前の片の続きとして生成する（つなぎ目が自然になります）", value=True,
+        info="前の片の文章も入力に含まれるため、長すぎて失敗するときはオフにしてください。",
+    )
+    return silence, split, chain
+
+
+def _build_continuation_panel():
+    """続き生成の入力（前の音声とその文章）。戻り値は (欄を囲むアコーディオン, 音声, 文章)。"""
+    with gr.Accordion("🔗 続き生成（前の音声の続きとして話す）", open=False) as accordion:
+        gr.Markdown(
+            "前の音声と、その音声で話している文章を入れると、声と話し方のトーンを引き継いで続きを話します。"
+            "「テキスト」欄には、続きに話す文章だけを入れてください。"
+            "前の音声は長いほど入力が重くなり、新しい音声との合計が1回の上限（60秒）を超える分は古い側から切り捨てます。"
+        )
+        audio = gr.Audio(label="前の音声", type="filepath")
+        text = gr.Textbox(
+            label="前の音声の文章（タグ・読み辞書もここに効きます）", lines=2,
+            placeholder="前の音声で話している文章をそのまま入力...",
+        )
+    return accordion, audio, text
+
+
+def _continue_from_result(audio, text):
+    """生成結果を続き生成の元にして、テキスト欄を次の文章のために空にする。"""
+    if not audio:
+        gr.Warning("続きの元にする生成音声がありません。先に音声を生成してください。")
+        return gr.skip(), gr.skip(), gr.skip(), gr.skip()
+    return audio, text or "", "", gr.update(open=True)
+
+
+def _build_guidance_panel():
+    """詳細なガイダンス（上級者向け）。戻り値は _guidance_kwargs の引数の順のコンポーネント。"""
+    d = _REQUEST_DEFAULTS
+    with gr.Accordion("🧪 詳細なガイダンス（上級者向け・標準のままで十分です）", open=False):
+        mode = gr.Dropdown(
+            ["independent", "alternating"], value=d["cfg_guidance_mode"], label="条件反映方式",
+            info="independent=条件ごとに別々に反映（標準）／alternating=ステップごとに交互に反映",
+        )
+        with gr.Row():
+            min_t = gr.Slider(0.0, 1.0, d["cfg_min_t"], step=0.05, label="条件反映の開始（flow time）")
+            max_t = gr.Slider(0.0, 1.0, d["cfg_max_t"], step=0.05, label="条件反映の終了（flow time）")
+        with gr.Row():
+            min_t_voice = gr.Slider(0.0, 1.0, d["cfg_min_t_voice"], step=0.05, label="Voice反映の開始")
+            min_t_style = gr.Slider(0.0, 1.0, d["cfg_min_t_style"], step=0.05, label="Style反映の開始")
+            min_t_tag = gr.Slider(0.0, 1.0, d["cfg_min_t_tag"], step=0.05, label="タグ反映の開始")
+        gr.Markdown(
+            "flow time は 1 がノイズ、0 が音声です。反映の開始を下げるほど、その条件を生成の終盤まで効かせます。"
+        )
+        with gr.Row():
+            truncation = gr.Number(
+                value=None, minimum=0.01, maximum=10, label="ノイズの打ち切り係数（空欄=使わない）",
+            )
+            rescale_k = gr.Number(
+                value=None, minimum=0.01, maximum=100, label="再スケーリング係数（空欄=使わない）",
+            )
+            rescale_sigma = gr.Number(
+                value=None, minimum=0.01, maximum=100, label="再スケーリングの強さ（空欄=使わない）",
+                info="係数と強さは、両方入力するか両方空欄にします。",
+            )
+    return [mode, min_t, max_t, min_t_voice, min_t_style, min_t_tag, truncation, rescale_k, rescale_sigma]
+
+
 def _speed_slider(speed_label_suffix):
     return gr.Slider(0.5, 2.0, 1.0, step=0.1, label=f"🎚️ 話速{speed_label_suffix}")
 
@@ -1054,7 +1227,7 @@ RESTORE_RANGES = {
     "b_steps": (1, 120), "v_steps": (1, 120),
     "b_max_seconds": (5, MAX_GENERATION_SECONDS), "b_seconds": (0, MAX_GENERATION_SECONDS),
     "b_dur_scale": (0.5, 1.5), "b_sway_coeff": (-1.0, 1.5), "v_sway_coeff": (-1.0, 1.5),
-    "b_speaker_kv": (1.0, 3.0),
+    "b_speaker_kv": (1.0, 3.0), "b_silence": (0.0, MAX_TAIL_SILENCE), "v_silence": (0.0, MAX_TAIL_SILENCE),
 }
 
 
@@ -1112,9 +1285,11 @@ def build_ui():
                                         label="埋め込みパス (.speaker.safetensors, 任意)",
                                         value="", scale=1,
                                     )
+                        b_cont_panel, b_cont_audio, b_cont_text = _build_continuation_panel()
                         with gr.Group():
                             b_style = _build_style_panel("b")
                         b_speed = _speed_slider(speed_label_suffix)
+                        b_silence, b_split, b_chain = _build_output_options()
                         b_cfg_t = _cfg_slider(CFG_TEXT_LABEL, 3.0)
                         b_cfg_style = _cfg_slider(CFG_STYLE_LABEL, 5.0)
                         b_cfg_tag = _cfg_slider(CFG_TAG_LABEL, 5.0)
@@ -1155,12 +1330,14 @@ def build_ui():
                                 info="参照音声／埋め込みの声に似にくいときに少しずつ上げてください（実験的・上げすぎると不自然になります）",
                             )
                             b_lora_adapter = gr.Textbox(label="LoRA Adapter Directory (optional)", value="")
+                            b_guidance = _build_guidance_panel()
                     with gr.Column(scale=2, elem_id="b_out_col"):
                         b_btn = gr.Button("🎵 音声を生成", variant="primary", size="lg")
                         b_cand = gr.Radio([], label="🎲 候補を切り替え", visible=False)
                         b_paths = gr.State([])
                         b_out = gr.Audio(label="🔈 生成音声", type="filepath", elem_classes="yuupro-player")
                         b_dl = gr.DownloadButton(label="💾 WAVをダウンロード", visible=False)
+                        b_cont_btn = gr.Button("🔗 この音声の続きを作る", size="sm")
                         b_ref_dd, b_ref_evts = _build_ref_preset_accordion(b_ref)
                         b_info = gr.Textbox(label="ℹ️ 生成情報", interactive=False, lines=3)
 
@@ -1199,10 +1376,12 @@ def build_ui():
                                 lambda p: gr.skip() if VOICE_CAPTION_PRESETS.get(p) is None else VOICE_CAPTION_PRESETS.get(p, ""),
                                 inputs=[v_voice_preset], outputs=[v_voice],
                             )
+                        v_cont_panel, v_cont_audio, v_cont_text = _build_continuation_panel()
                         with gr.Group():
                             v_style = _build_style_panel("v")
 
                         v_speed = _speed_slider(speed_label_suffix)
+                        v_silence, v_split, v_chain = _build_output_options()
                         v_cfg_t = _cfg_slider(CFG_TEXT_LABEL, 3.0)
                         v_cfg_voice = _cfg_slider(CFG_VOICE_LABEL, 3.0)
                         v_cfg_style = _cfg_slider(CFG_STYLE_LABEL, 5.0)
@@ -1225,12 +1404,14 @@ def build_ui():
                                     label="Sway Coeff", minimum=-1.0, maximum=1.5, value=-1.0, step=0.1,
                                     interactive=False,
                                 )
+                            v_guidance = _build_guidance_panel()
                     with gr.Column(scale=2, elem_id="v_out_col"):
                         v_btn = gr.Button("🎵 音声を生成", variant="primary", size="lg")
                         v_cand = gr.Radio([], label="🎲 候補を切り替え", visible=False)
                         v_paths = gr.State([])
                         v_out = gr.Audio(label="🔈 生成音声", type="filepath", elem_classes="yuupro-player")
                         v_dl = gr.DownloadButton(label="💾 WAVをダウンロード", visible=False)
+                        v_cont_btn = gr.Button("🔗 この音声の続きを作る", size="sm")
                         with gr.Accordion("🔊 試聴（同じ文章で比較生成）", open=False):
                             v_preview_btn = gr.Button("🔊 試聴（同じ文章で比較生成）", size="lg")
                             v_preview_cand = gr.Radio([], label="🎲 候補を切り替え（試聴）", visible=False)
@@ -1303,11 +1484,11 @@ def build_ui():
         # 生成とモデル解放は同じ concurrency_id で直列化する（生成中に解放されないように）。
         b_btn.click(
             generate_clone,
-            [b_text, b_style, b_ref, b_extra_refs, b_speaker_embed_file, b_speaker_embed_path, b_steps, b_cfg_t, b_cfg_s, b_cfg_style, b_cfg_tag, b_seed, b_speed, dict_input, dict_enabled, b_save, b_candidates, b_max_seconds, b_seconds, b_dur_scale, b_t_schedule, b_sway_coeff, b_speaker_kv, b_lora_adapter],
+            [b_text, b_style, b_ref, b_extra_refs, b_speaker_embed_file, b_speaker_embed_path, b_steps, b_cfg_t, b_cfg_s, b_cfg_style, b_cfg_tag, b_seed, b_speed, dict_input, dict_enabled, b_save, b_candidates, b_max_seconds, b_seconds, b_dur_scale, b_t_schedule, b_sway_coeff, b_speaker_kv, b_lora_adapter, b_silence, b_split, b_chain, b_cont_audio, b_cont_text, *b_guidance],
             [b_out, b_cand, b_paths, b_dl, b_info],
             concurrency_id="synthesis",
         )
-        _design_inputs = [v_text, v_voice, v_style, v_steps, v_cfg_t, v_cfg_voice, v_cfg_style, v_cfg_tag, v_seed, v_speed, dict_input, dict_enabled, v_save, v_candidates, v_t_schedule, v_sway_coeff]
+        _design_inputs = [v_text, v_voice, v_style, v_steps, v_cfg_t, v_cfg_voice, v_cfg_style, v_cfg_tag, v_seed, v_speed, dict_input, dict_enabled, v_save, v_candidates, v_t_schedule, v_sway_coeff, v_silence, v_split, v_chain, v_cont_audio, v_cont_text, *v_guidance]
         v_btn.click(
             generate_design, _design_inputs,
             [v_out, v_cand, v_paths, v_dl, v_info],
@@ -1319,6 +1500,16 @@ def build_ui():
             concurrency_id="synthesis",
         )
         m_unload.click(unload_model, concurrency_id="synthesis")
+
+        # 生成結果を続き生成の元にする（テキスト欄は次の文章のために空になる）
+        for _btn, _audio, _text, _cont_audio, _cont_text, _panel in [
+            (b_cont_btn, b_out, b_text, b_cont_audio, b_cont_text, b_cont_panel),
+            (v_cont_btn, v_out, v_text, v_cont_audio, v_cont_text, v_cont_panel),
+        ]:
+            _btn.click(
+                _continue_from_result, [_audio, _text], [_cont_audio, _cont_text, _text, _panel],
+                queue=False, api_name=False,
+            )
 
         for _cand, _paths, _out, _dl in [
             (b_cand, b_paths, b_out, b_dl), (v_cand, v_paths, v_out, v_dl),
@@ -1341,12 +1532,13 @@ def build_ui():
             "b_save": b_save, "b_candidates": b_candidates, "b_steps": b_steps, "b_cfg_s": b_cfg_s,
             "b_max_seconds": b_max_seconds, "b_seconds": b_seconds, "b_dur_scale": b_dur_scale,
             "b_seed": b_seed, "b_t_schedule": b_t_schedule, "b_sway_coeff": b_sway_coeff,
-            "b_speaker_kv": b_speaker_kv,
+            "b_speaker_kv": b_speaker_kv, "b_silence": b_silence, "b_split": b_split, "b_chain": b_chain,
             "v_text": v_text, "v_voice": v_voice, "v_style": v_style, "v_speed": v_speed,
             "v_cfg_t": v_cfg_t, "v_cfg_voice": v_cfg_voice, "v_cfg_style": v_cfg_style,
             "v_cfg_tag": v_cfg_tag,
             "v_save": v_save, "v_candidates": v_candidates, "v_steps": v_steps,
             "v_seed": v_seed, "v_t_schedule": v_t_schedule, "v_sway_coeff": v_sway_coeff,
+            "v_silence": v_silence, "v_split": v_split, "v_chain": v_chain,
         }
         opts.attach_input_memory(_persist)
         _persist_keys = list(_persist)
