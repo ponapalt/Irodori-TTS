@@ -571,6 +571,16 @@ class HandlerTests(unittest.TestCase):
         self.assertEqual(request.cfg_min_t_tag, 0.4)
         self.assertEqual(request.truncation_factor, 1.5)
 
+    def test_zero_in_the_optional_guidance_fields_means_unused(self):
+        generated = []
+        real = self.runtime.synthesize
+        self.runtime.synthesize = lambda req, **kwargs: generated.append(req) or real(req, **kwargs)
+        self._design(truncation_factor=0, rescale_k=0, rescale_sigma=0)
+        request = generated[0]
+        self.assertIsNone(request.truncation_factor)
+        self.assertIsNone(request.rescale_k)
+        self.assertIsNone(request.rescale_sigma)
+
     def test_runtime_key_accepts_the_fields_the_app_sets(self):
         key = self.app._make_key("dummy.safetensors", self.app._resolve_precision())
         self.assertEqual(key.codec_repo, self.app.CODEC_REPO)

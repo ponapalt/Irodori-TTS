@@ -835,9 +835,11 @@ def _continuation_kwargs(cont_audio, cont_text, dict_text, dict_enabled):
 
 def _guidance_kwargs(guidance_mode, cfg_min_t, cfg_max_t, cfg_min_t_voice, cfg_min_t_style,
                      cfg_min_t_tag, truncation_factor, rescale_k, rescale_sigma):
-    """「詳細なガイダンス」欄の値。空欄の数値は None（その機能を使わない）。"""
+    """「詳細なガイダンス」欄の値。空欄と 0 以下の数値は None（その機能を使わない）。"""
     def blank_is_none(value):
-        return None if value is None or str(value).strip() == "" else float(value)
+        if value is None or str(value).strip() == "":
+            return None
+        return float(value) if float(value) > 0 else None
 
     return {
         "cfg_guidance_mode": guidance_mode, "cfg_min_t": cfg_min_t, "cfg_max_t": cfg_max_t,
@@ -1198,14 +1200,14 @@ def _build_guidance_panel():
         )
         with gr.Row():
             truncation = gr.Number(
-                value=None, minimum=0.01, maximum=10, label="ノイズの打ち切り係数（空欄=使わない）",
+                value=None, minimum=0, maximum=10, label="ノイズの打ち切り係数（空欄か0=使わない）",
             )
             rescale_k = gr.Number(
-                value=None, minimum=0.01, maximum=100, label="再スケーリング係数（空欄=使わない）",
+                value=None, minimum=0, maximum=100, label="再スケーリング係数（空欄か0=使わない）",
             )
             rescale_sigma = gr.Number(
-                value=None, minimum=0.01, maximum=100, label="再スケーリングの強さ（空欄=使わない）",
-                info="係数と強さは、両方入力するか両方空欄にします。",
+                value=None, minimum=0, maximum=100, label="再スケーリングの強さ（空欄か0=使わない）",
+                info="係数と強さは、両方入力するか、両方を空欄（または0）にします。",
             )
     return [mode, min_t, max_t, min_t_voice, min_t_style, min_t_tag, truncation, rescale_k, rescale_sigma]
 
